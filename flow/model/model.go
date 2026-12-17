@@ -14,8 +14,9 @@ import (
 )
 
 type NameAndExclude struct {
-	Exclude map[string]struct{}
-	Name    string
+	Exclude         map[string]struct{}
+	PostgresInclude map[string]struct{}
+	Name            string
 }
 
 func NewNameAndExclude(name string, exclude []string) NameAndExclude {
@@ -27,6 +28,25 @@ func NewNameAndExclude(name string, exclude []string) NameAndExclude {
 		}
 	}
 	return NameAndExclude{Name: name, Exclude: exset}
+}
+
+func NewTableFilter(mapping *protos.TableMapping) NameAndExclude {
+	f := NewNameAndExclude(mapping.DestinationTableIdentifier, mapping.Exclude)
+	if len(mapping.PostgresInclude) > 0 {
+		f.PostgresInclude = make(map[string]struct{}, len(mapping.PostgresInclude))
+		for _, col := range mapping.PostgresInclude {
+			f.PostgresInclude[col] = struct{}{}
+		}
+	}
+	return f
+}
+
+func (f NameAndExclude) SkipPostgresColumn(name string) bool {
+	if _, excluded := f.Exclude[name]; excluded {
+		return true
+	}
+	_, included := f.PostgresInclude[name]
+	return len(f.PostgresInclude) > 0 && !included
 }
 
 type RecordTypeCounts struct {

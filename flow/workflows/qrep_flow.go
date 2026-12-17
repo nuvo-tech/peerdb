@@ -114,6 +114,7 @@ func (q *QRepFlowExecution) setupTableSchema(ctx workflow.Context, tableName str
 			{
 				SourceTableIdentifier:      tableName,
 				DestinationTableIdentifier: q.config.DestinationTableIdentifier,
+				PostgresInclude:            q.config.PostgresInclude,
 			},
 		},
 		FlowName: q.config.FlowJobName,
@@ -154,6 +155,7 @@ func (q *QRepFlowExecution) setupWatermarkTableOnDestination(ctx workflow.Contex
 					SourceTableIdentifier:      q.config.WatermarkTable,
 					DestinationTableIdentifier: q.config.DestinationTableIdentifier,
 					Exclude:                    q.config.Exclude,
+					PostgresInclude:            q.config.PostgresInclude,
 					Columns:                    q.config.Columns,
 				},
 			},
