@@ -364,11 +364,14 @@ func corePullQRepRecords(
 		return 0, 0, fmt.Errorf("unable to parse source table: %w", err)
 	}
 
+	if len(config.PostgresInclude) > 0 && config.Query != "" {
+		return 0, 0, fmt.Errorf("postgres_include requires a generated snapshot query")
+	}
 	selectedColumns := "*"
-	if len(config.Exclude) != 0 || len(partition.ChildTableRanges) > 0 {
+	if len(config.PostgresInclude) > 0 || len(config.Exclude) > 0 || len(partition.ChildTableRanges) > 0 {
 		// derive columns from the source directly; the catalog schema may be absent
 		// (e.g. resync/table-addition renames the destination) and isn't needed here
-		columns, err := c.GetSelectedColumns(ctx, parsedSrcTable, config.Exclude)
+		columns, err := c.GetSelectedColumns(ctx, parsedSrcTable, config.Exclude, config.PostgresInclude)
 		if err != nil {
 			return 0, 0, fmt.Errorf("failed to get selected columns: %w", err)
 		}

@@ -221,6 +221,7 @@ func (s *SnapshotFlowExecution) cloneTable(
 		Env:                        s.config.Env,
 		ParentMirrorName:           flowName,
 		Exclude:                    mapping.Exclude,
+		PostgresInclude:            mapping.PostgresInclude,
 		Columns:                    mapping.Columns,
 		Version:                    s.config.Version,
 		Flags:                      s.config.Flags,

@@ -361,7 +361,7 @@ func processTuple[Items model.Items](
 
 	for idx, tcol := range tuple.Columns {
 		rcol := rel.Columns[idx]
-		if _, ok := nameAndExclude.Exclude[rcol.Name]; ok {
+		if nameAndExclude.SkipPostgresColumn(rcol.Name) {
 			continue
 		}
 		if tcol.DataType == 'u' {
@@ -1296,6 +1296,9 @@ func processRelationMessage[Items model.Items](
 
 	currRelMap := make(map[string]string, len(currRel.Columns))
 	for _, column := range currRel.Columns {
+		if currRelDstInfo.SkipPostgresColumn(column.Name) {
+			continue
+		}
 		switch prevSchema.System {
 		case protos.TypeSystem_Q:
 			qKind := p.postgresOIDToQValueKind(column.DataType, customTypeMapping, p.internalVersion)
@@ -1329,8 +1332,7 @@ func processRelationMessage[Items model.Items](
 		if inPrevRel {
 			return false
 		}
-		_, isExcluded := p.tableNameMapping[p.srcTableIDNameMapping[currRel.RelationID]].Exclude[columnName]
-		return !isExcluded
+		return !currRelDstInfo.SkipPostgresColumn(columnName)
 	}
 
 	addedColumnNames := make([]string, 0)

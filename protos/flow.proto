@@ -36,6 +36,9 @@ message TableMapping {
   string destination_table_identifier = 2;
   string partition_key = 3;
   repeated string exclude = 4;
+  // Optional PostgreSQL source allowlist. Empty preserves exclusion-only behavior.
+  // All replica identity columns must be included. Deploy compatible workers before use.
+  repeated string postgres_include = 100;
   repeated ColumnSetting columns = 5;
   TableEngine engine = 6;
   string sharding_key = 7;
@@ -436,6 +439,7 @@ message QRepConfig {
 
   string parent_mirror_name = 25; // internal
   repeated string exclude = 26;
+  repeated string postgres_include = 100;
 
   repeated ColumnSetting columns = 27;
   uint32 version = 28; // internal

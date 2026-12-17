@@ -403,8 +403,17 @@ func (c *PostgresConnector) GetTableSchema(
 func (c *PostgresConnector) GetSelectedColumns(
 	ctx context.Context,
 	sourceTable *common.QualifiedTable,
-	excludedColumns []string,
+	excludedColumns, includedColumns []string,
 ) ([]string, error) {
+	// Select the reviewed identifiers directly. A missing column must fail the SELECT.
+	if len(includedColumns) > 0 {
+		for i, col := range includedColumns {
+			if col == "" || len(col) > 63 || strings.ContainsRune(col, 0) || slices.Contains(excludedColumns, col) || slices.Contains(includedColumns[:i], col) {
+				return nil, fmt.Errorf("invalid or conflicting postgres_include column %q", col)
+			}
+		}
+		return slices.Clone(includedColumns), nil
+	}
 	quotedExcludedColumns := make([]string, 0, len(excludedColumns))
 	for _, col := range excludedColumns {
 		quotedExcludedColumns = append(quotedExcludedColumns, utils.QuoteLiteral(col))
@@ -573,8 +582,8 @@ func (c *PostgresConnector) getTableSchemaForTable(
 	}
 
 	selectedColumnsStr := "*"
-	if len(tm.Exclude) > 0 {
-		selectedColumns, err := c.GetSelectedColumns(ctx, schemaTable, tm.Exclude)
+	if len(tm.PostgresInclude) > 0 || len(tm.Exclude) > 0 {
+		selectedColumns, err := c.GetSelectedColumns(ctx, schemaTable, tm.Exclude, tm.PostgresInclude)
 		if err != nil {
 			return nil, err
 		}
@@ -650,7 +659,14 @@ func (c *PostgresConnector) getTableSchemaForTable(
 		})
 	}
 
-	// if we have no pkey, we will use all columns as the pkey for the MERGE statement
+	if len(tm.PostgresInclude) > 0 {
+		for _, key := range pKeyCols {
+			if !slices.Contains(columnNames, key) {
+				return nil, fmt.Errorf("postgres_include must include replica identity column %q", key)
+			}
+		}
+	}
+	// Without a primary key, use the projected columns for the MERGE statement.
 	if replicaIdentityType == ReplicaIdentityFull && len(pKeyCols) == 0 {
 		pKeyCols = columnNames
 	}

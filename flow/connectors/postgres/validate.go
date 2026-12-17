@@ -54,8 +54,8 @@ func (c *PostgresConnector) CheckSourceTables(
 			utils.QuoteLiteral(parsedTable.Namespace), utils.QuoteLiteral(parsedTable.Table)))
 
 		selectedColumnsStr := "*"
-		if excludedColumns := tableMappings[idx].Exclude; len(excludedColumns) != 0 {
-			selectedColumns, err := c.GetSelectedColumns(ctx, parsedTable, excludedColumns)
+		if len(tableMappings[idx].PostgresInclude) > 0 || len(tableMappings[idx].Exclude) > 0 {
+			selectedColumns, err := c.GetSelectedColumns(ctx, parsedTable, tableMappings[idx].Exclude, tableMappings[idx].PostgresInclude)
 			if err != nil {
 				return fmt.Errorf("failed to get selected columns for SELECT check: %w", err)
 			}
