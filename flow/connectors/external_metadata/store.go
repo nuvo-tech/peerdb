@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pglogrepl"
@@ -203,6 +205,47 @@ func (p *PostgresMetadata) GetLastNormalizeBatchID(ctx context.Context, jobName 
 		return 0, err
 	}
 	return normalizeBatchID.Int64, nil
+}
+
+// InitializeResyncCheckpoint seeds CDC after a successful snapshot. An activity
+// retry may observe its own insert, but must never replace another snapshot or
+// rewind a mirror that has already started processing batches.
+func (p *PostgresMetadata) InitializeResyncCheckpoint(ctx context.Context, jobName string, checkpoint model.CdcCheckpoint) error {
+	if strings.TrimSpace(jobName) == "" || strings.TrimSpace(checkpoint.Text) == "" ||
+		checkpoint.ID <= 0 || checkpoint.ID == math.MaxInt64 {
+		return errors.New("invalid resync checkpoint")
+	}
+
+	return pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+		insert, err := tx.Exec(ctx, `
+			INSERT INTO `+lastSyncStateTableName+` (job_name, last_offset, last_text, sync_batch_id)
+			VALUES ($1, $2, $3, 0)
+			ON CONFLICT (job_name) DO NOTHING
+		`, jobName, checkpoint.ID, checkpoint.Text)
+		if err != nil {
+			return fmt.Errorf("failed to initialize resync checkpoint: %w", err)
+		}
+		if insert.RowsAffected() == 1 {
+			return nil
+		}
+
+		// A concurrent insert can win the conflict without being visible to
+		// the INSERT's snapshot. Check it in a new statement under a row lock.
+		retry, err := tx.Exec(ctx, `
+			SELECT 1 FROM `+lastSyncStateTableName+`
+			WHERE job_name = $1 AND last_offset = $2 AND last_text = $3
+				AND sync_batch_id = 0 AND normalize_batch_id IS NULL
+				AND latest_batch_id_in_raw_table IS NULL AND table_batch_id_data = '{}'::jsonb
+			FOR UPDATE
+		`, jobName, checkpoint.ID, checkpoint.Text)
+		if err != nil {
+			return fmt.Errorf("failed to check existing resync checkpoint: %w", err)
+		}
+		if retry.RowsAffected() != 1 {
+			return fmt.Errorf("existing sync metadata conflicts with resync checkpoint for %q", jobName)
+		}
+		return nil
+	})
 }
 
 func (p *PostgresMetadata) SetLastOffset(ctx context.Context, jobName string, offset model.CdcCheckpoint) error {

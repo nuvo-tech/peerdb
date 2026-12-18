@@ -67,6 +67,22 @@ func (s *SnapshotFlowExecution) setupReplication(
 		ExistingReplicationSlotName: s.config.ReplicationSlotName,
 		Env:                         s.config.Env,
 	}
+	// Older histories scheduled SetupReplication before looking up the peer types.
+	if s.config.Resync && s.config.DoInitialSnapshot && !s.config.InitialSnapshotOnly &&
+		s.config.ReplicationSlotName == "" &&
+		workflow.GetVersion(ctx, "postgres-clickhouse-resync-slot", workflow.DefaultVersion, 1) == 1 {
+		destination, err := getPeerType(ctx, s.config.DestinationName)
+		if err != nil {
+			return nil, err
+		}
+		if destination == protos.DBType_CLICKHOUSE {
+			source, err := getPeerType(ctx, s.config.SourceName)
+			if err != nil {
+				return nil, err
+			}
+			setupReplicationInput.ClickhouseResync = source == protos.DBType_POSTGRES
+		}
+	}
 
 	var res *protos.SetupReplicationOutput
 	if err := workflow.ExecuteActivity(ctx, snapshot.SetupReplication, setupReplicationInput).Get(ctx, &res); err != nil {
@@ -328,6 +344,18 @@ func (s *SnapshotFlowExecution) cloneTablesWithSlot(
 		return fmt.Errorf("failed to clone tables: %w", err)
 	}
 
+	// Publish the snapshot boundary only after every clone succeeded and
+	// before the parent workflow can swap the replacement tables into view.
+	if slotInfo.GetRequiresResyncCheckpoint() {
+		commitCtx := workflow.WithActivityOptions(sessionCtx, workflow.ActivityOptions{
+			StartToCloseTimeout: time.Minute,
+			RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 3},
+		})
+		if err := workflow.ExecuteActivity(commitCtx, snapshot.CommitResyncCheckpoint,
+			s.config.FlowJobName, snapshotName).Get(commitCtx, nil); err != nil {
+			return fmt.Errorf("failed to commit resync checkpoint: %w", err)
+		}
+	}
 	return nil
 }
 

@@ -223,12 +223,15 @@ message SetupReplicationInput {
   string existing_replication_slot_name = 7;
   string peer_name = 8;
   string destination_name = 9;
+  // Internal only. A full PostgreSQL to ClickHouse replacement with an implicit slot.
+  bool clickhouse_resync = 10;
 }
 
 message SetupReplicationOutput {
   reserved 3;
   string slot_name = 1;
   string snapshot_name = 2;
+  bool requires_resync_checkpoint = 4;
 }
 
 message CreateRawTableInput {

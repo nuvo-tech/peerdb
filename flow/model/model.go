@@ -218,7 +218,9 @@ type SyncCompositeResponse struct {
 }
 
 type SetupReplicationResult struct {
-	Conn             interface{ Close(context.Context) error }
+	Conn interface{ Close(context.Context) error }
+	// Revalidate a reused slot after the last snapshot reader finishes.
+	ResyncCheckpoint func(context.Context) (CdcCheckpoint, error)
 	SlotName         string
 	SnapshotName     string
 	SupportsTIDScans bool

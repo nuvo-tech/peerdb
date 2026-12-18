@@ -187,9 +187,10 @@ func (c *PostgresConnector) MaybeStartReplication(
 	ctx context.Context,
 	slotName string,
 	publicationName string,
-	lastOffset int64,
+	checkpoint model.CdcCheckpoint,
 	pgVersion shared.PGVersion,
 ) error {
+	lastOffset := checkpoint.ID
 	if c.replState != nil && (c.replState.Offset != lastOffset ||
 		c.replState.Slot != slotName ||
 		c.replState.Publication != publicationName) {
@@ -214,12 +215,29 @@ func (c *PostgresConnector) MaybeStartReplication(
 
 		c.replLock.Lock()
 		defer c.replLock.Unlock()
+		resync := strings.HasPrefix(checkpoint.Text, resyncCheckpointPrefix)
+		var source pglogrepl.IdentifySystemResult
+		if resync {
+			source, err = pglogrepl.IdentifySystem(ctx, c.replConn.PgConn())
+			if err != nil {
+				return fmt.Errorf("identify resync source: %w", err)
+			}
+		}
 		if err := pglogrepl.StartReplication(
 			ctx, c.replConn.PgConn(), common.QuoteIdentifier(slotName), startLSN, replicationOpts); err != nil {
 			c.logger.Error("error starting replication", slog.Any("error", err))
 			return fmt.Errorf("error starting replication at startLsn - %d: %w", startLSN, err)
 		}
 
+		// PostgreSQL can silently start later than requested if another consumer
+		// advanced the slot. Check while we own it, before publishing replState
+		// or allowing the keepalive to send any acknowledgement.
+		if resync {
+			if err := c.validateResyncCheckpoint(ctx, source, slotName, c.replConn.PgConn().PID(), checkpoint); err != nil {
+				c.replConn.Close(ctx)
+				return err
+			}
+		}
 		c.logger.Info(fmt.Sprintf("started replication on slot %s at startLSN: %d", slotName, startLSN))
 		c.replState = &ReplState{
 			Slot:        slotName,
@@ -317,7 +335,7 @@ func pullCore[Items model.Items](
 	if err != nil {
 		return err
 	}
-	if err := c.MaybeStartReplication(ctx, slotName, publicationName, req.LastOffset.ID, pgVersion); err != nil {
+	if err := c.MaybeStartReplication(ctx, slotName, publicationName, req.LastOffset, pgVersion); err != nil {
 		c.logger.Error("error starting replication", slog.Any("error", err))
 		return err
 	}
@@ -810,9 +828,9 @@ func (c *PostgresConnector) SetupReplication(
 		return model.SetupReplicationResult{}, err
 	}
 
-	skipSnapshotExport, err := internal.PeerDBSkipSnapshotExport(ctx, req.Env)
-	if err != nil {
-		c.logger.Error("failed to check PEERDB_SKIP_SNAPSHOT_EXPORT, proceeding with export snapshot", slog.Any("error", err))
+	skipSnapshotExport, exportErr := internal.PeerDBSkipSnapshotExport(ctx, req.Env)
+	if exportErr != nil {
+		c.logger.Error("failed to check PEERDB_SKIP_SNAPSHOT_EXPORT, proceeding with export snapshot", slog.Any("error", exportErr))
 		skipSnapshotExport = false
 	}
 
@@ -843,6 +861,13 @@ func (c *PostgresConnector) SetupReplication(
 		}
 	})
 	defer stopSlotCreateWarning()
+
+	if exists.SlotExists && req.DoInitialSnapshot && req.ClickhouseResync && req.ExistingReplicationSlotName == "" {
+		if exportErr != nil || skipSnapshotExport || !exists.PublicationExists || len(req.TableNameMapping) == 0 || len(slotName) > 63 {
+			return model.SetupReplicationResult{}, shared.ErrSlotAlreadyExists
+		}
+		return c.exportResyncSnapshot(ctx, slotName, req.Env)
+	}
 
 	// Create the replication slot and publication
 	return c.createSlotAndPublication(ctx, exists, slotName, publicationName, tableNameMapping,

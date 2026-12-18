@@ -11,17 +11,31 @@ import (
 
 	"github.com/PeerDB-io/peerdb/flow/alerting"
 	"github.com/PeerDB-io/peerdb/flow/connectors"
+	connmetadata "github.com/PeerDB-io/peerdb/flow/connectors/external_metadata"
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 	"github.com/PeerDB-io/peerdb/flow/internal"
+	"github.com/PeerDB-io/peerdb/flow/model"
 	"github.com/PeerDB-io/peerdb/flow/pkg/common"
 	"github.com/PeerDB-io/peerdb/flow/shared"
 )
 
 type SlotSnapshotState struct {
-	connector      connectors.CDCPullConnectorCore
-	connectorClose func(ctx context.Context)
-	slotConn       interface{ Close(context.Context) error }
-	snapshotName   string
+	output           *protos.SetupReplicationOutput
+	runID            string
+	activityID       string
+	resyncCheckpoint func(context.Context) (model.CdcCheckpoint, error)
+	connector        connectors.CDCPullConnectorCore
+	connectorClose   func(ctx context.Context)
+	slotConn         interface{ Close(context.Context) error }
+}
+
+// A lost activity completion must not orphan the exporter and pin WAL.
+// Only the exact same setup activity can reuse a live snapshot.
+func (s SlotSnapshotState) setupResult(info activity.Info) (*protos.SetupReplicationOutput, error) {
+	if s.runID != info.WorkflowExecution.RunID || s.activityID != info.ActivityID {
+		return nil, fmt.Errorf("another snapshot owns the replication slot")
+	}
+	return s.output, nil
 }
 
 type TxSnapshotState struct {
@@ -43,6 +57,9 @@ func (a *SnapshotActivity) CloseSlotKeepAlive(ctx context.Context, flowJobName s
 	defer a.SnapshotStatesMutex.Unlock()
 
 	if s, ok := a.SlotSnapshotStates[flowJobName]; ok {
+		if s.resyncCheckpoint != nil && s.runID != activity.GetInfo(ctx).WorkflowExecution.RunID {
+			return fmt.Errorf("cannot close a resync snapshot owned by another run")
+		}
 		if s.slotConn != nil {
 			logger := internal.LoggerFromCtx(ctx)
 			if err := s.slotConn.Close(ctx); err != nil {
@@ -63,6 +80,13 @@ func (a *SnapshotActivity) SetupReplication(
 	config *protos.SetupReplicationInput,
 ) (*protos.SetupReplicationOutput, error) {
 	ctx = context.WithValue(ctx, shared.FlowNameKey, config.FlowJobName)
+	info := activity.GetInfo(ctx)
+	a.SnapshotStatesMutex.Lock()
+	previous, exists := a.SlotSnapshotStates[config.FlowJobName]
+	a.SnapshotStatesMutex.Unlock()
+	if exists && (config.ClickhouseResync || previous.resyncCheckpoint != nil) {
+		return previous.setupResult(info)
+	}
 	logger := internal.LoggerFromCtx(ctx)
 	a.Alerter.LogFlowInfo(ctx, config.FlowJobName, "Setting up replication slot and publication")
 
@@ -86,21 +110,51 @@ func (a *SnapshotActivity) SetupReplication(
 		logger.Info("slot created", slog.String("SlotName", slotInfo.SlotName))
 	}
 
+	output := &protos.SetupReplicationOutput{
+		RequiresResyncCheckpoint: slotInfo.ResyncCheckpoint != nil,
+		SlotName:                 slotInfo.SlotName,
+		SnapshotName:             slotInfo.SnapshotName,
+	}
 	a.SnapshotStatesMutex.Lock()
+	if prior, ok := a.SlotSnapshotStates[config.FlowJobName]; ok && (config.ClickhouseResync || prior.resyncCheckpoint != nil) {
+		a.SnapshotStatesMutex.Unlock()
+		// Two attempts overlapped. Release only the redundant session.
+		if slotInfo.Conn != nil {
+			slotInfo.Conn.Close(ctx)
+		}
+		connClose(ctx)
+		return prior.setupResult(info)
+	}
 	a.SlotSnapshotStates[config.FlowJobName] = SlotSnapshotState{
-		slotConn:       slotInfo.Conn,
-		snapshotName:   slotInfo.SnapshotName,
-		connector:      conn,
-		connectorClose: connClose,
+		output:           output,
+		runID:            info.WorkflowExecution.RunID,
+		activityID:       info.ActivityID,
+		resyncCheckpoint: slotInfo.ResyncCheckpoint,
+		slotConn:         slotInfo.Conn,
+		connector:        conn,
+		connectorClose:   connClose,
 	}
 	a.SnapshotStatesMutex.Unlock()
 
 	a.Alerter.LogFlowInfo(ctx, config.FlowJobName, "Replication slot and publication setup complete")
 
-	return &protos.SetupReplicationOutput{
-		SlotName:     slotInfo.SlotName,
-		SnapshotName: slotInfo.SnapshotName,
-	}, nil
+	return output, nil
+}
+
+func (a *SnapshotActivity) CommitResyncCheckpoint(ctx context.Context, flowName, snapshotName string) error {
+	a.SnapshotStatesMutex.Lock()
+	state, ok := a.SlotSnapshotStates[flowName]
+	a.SnapshotStatesMutex.Unlock()
+	if !ok || state.resyncCheckpoint == nil || state.output.GetSnapshotName() != snapshotName ||
+		state.runID != activity.GetInfo(ctx).WorkflowExecution.RunID {
+		return fmt.Errorf("resync snapshot for %s is no longer available", flowName)
+	}
+	checkpoint, err := state.resyncCheckpoint(ctx)
+	if err != nil {
+		return err
+	}
+	metadata := connmetadata.NewPostgresMetadataFromCatalog(internal.LoggerFromCtx(ctx), a.CatalogPool)
+	return metadata.InitializeResyncCheckpoint(ctx, flowName, checkpoint)
 }
 
 func (a *SnapshotActivity) MaintainTx(ctx context.Context, sessionID string, flowName string, peer string, env map[string]string) error {
