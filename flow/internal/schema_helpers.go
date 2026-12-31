@@ -1,11 +1,13 @@
 package internal
 
 import (
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
 
 	"go.temporal.io/sdk/log"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 )
@@ -87,4 +89,31 @@ func BuildProcessedSchemaMapping(
 			slog.Any("schema", tableSchema))
 	}
 	return processedSchemaMapping
+}
+
+// RefreshedPostgresMappings removes only the requested columns, preserving
+// projection order. Never turn a restricted mapping into SELECT *.
+func RefreshedPostgresMappings(
+	mappings []*protos.TableMapping, removals []*protos.SnowflakeSchemaColumnRemoval,
+) ([]*protos.TableMapping, error) {
+	bySource := make(map[string][]string, len(removals))
+	for _, removal := range removals {
+		bySource[removal.SourceTableIdentifier] = removal.Columns
+	}
+	result := slices.Clone(mappings)
+	for i, mapping := range mappings {
+		removed := bySource[mapping.SourceTableIdentifier]
+		if len(removed) == 0 || len(mapping.PostgresInclude) == 0 {
+			continue
+		}
+		updated := proto.CloneOf(mapping)
+		updated.PostgresInclude = slices.DeleteFunc(updated.PostgresInclude, func(column string) bool {
+			return slices.Contains(removed, column)
+		})
+		if len(updated.PostgresInclude) == 0 {
+			return nil, fmt.Errorf("refresh would empty postgres_include for %s", mapping.SourceTableIdentifier)
+		}
+		result[i] = updated
+	}
+	return result, nil
 }

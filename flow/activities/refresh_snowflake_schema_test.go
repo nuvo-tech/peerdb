@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"slices"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
+	"github.com/PeerDB-io/peerdb/flow/internal"
+	"github.com/PeerDB-io/peerdb/flow/pkg/common"
 )
 
 func snowflakeRefreshFixture() (
@@ -258,4 +262,87 @@ func TestRefreshSnowflakeSchemaRejectsUnsafeCommit(t *testing.T) {
 			require.True(t, proto.Equal(original, cached["raw.user"]))
 		})
 	}
+}
+
+func TestRefreshSnowflakeSchemaProjectedColumns(t *testing.T) {
+	cfg, req, _, _ := snowflakeRefreshFixture()
+	mapping := cfg.TableMappings[0]
+	mapping.PostgresInclude = []string{"name", "password", "id"}
+	mapping.Exclude = []string{"private_note"}
+	refreshed, err := internal.RefreshedPostgresMappings(cfg.TableMappings, req.Tables)
+	require.NoError(t, err)
+	require.Equal(t, []string{"name", "id"}, refreshed[0].PostgresInclude)
+	require.Equal(t, []string{"private_note"}, refreshed[0].Exclude)
+	require.Equal(t, []string{"name", "password", "id"}, mapping.PostgresInclude)
+
+	physical := []string{"id", "name", "private_note", "password"}
+	getColumns := func(_ context.Context, table *common.QualifiedTable, exclude, include []string) ([]string, error) {
+		require.Equal(t, "user", table.Table)
+		require.Empty(t, exclude)
+		require.Empty(t, include)
+		return physical, nil
+	}
+	requireInvalidRefresh(t, checkDroppedPostgresColumns(t.Context(), refreshed, req, getColumns))
+	physical = physical[:3]
+	require.NoError(t, checkDroppedPostgresColumns(t.Context(), refreshed, req, getColumns))
+
+	mapping.PostgresInclude = []string{"password"}
+	_, err = internal.RefreshedPostgresMappings(cfg.TableMappings, req.Tables)
+	require.ErrorContains(t, err, "empty postgres_include")
+}
+
+func TestRefreshSnowflakeSchemaCatalogProjection(t *testing.T) {
+	if os.Getenv("PEERDB_CATALOG_HOST") == "" {
+		t.Skip("requires a test catalog")
+	}
+	ctx := t.Context()
+	conn, err := pgx.Connect(ctx, internal.GetCatalogConnectionStringFromEnv(ctx))
+	require.NoError(t, err)
+	defer conn.Close(context.Background())
+	_, err = conn.Exec(ctx, "CREATE TEMP TABLE flows (name text PRIMARY KEY, config_proto bytea, updated_at timestamptz)")
+	require.NoError(t, err)
+
+	cfg, req, _, _ := snowflakeRefreshFixture()
+	cfg.TableMappings[0].PostgresInclude = []string{"id", "password", "name"}
+	after, err := internal.RefreshedPostgresMappings(cfg.TableMappings, req.Tables)
+	require.NoError(t, err)
+	stored := proto.CloneOf(cfg)
+	stored.MaxBatchSize = 123
+	stored.TableMappings = append(stored.TableMappings, &protos.TableMapping{
+		SourceTableIdentifier: "public.other", DestinationTableIdentifier: "raw.other", PostgresInclude: []string{"id", "password"},
+	})
+	save := func() {
+		data, err := proto.Marshal(stored)
+		require.NoError(t, err)
+		_, err = conn.Exec(ctx, "INSERT INTO flows(name, config_proto) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET config_proto=$2", cfg.FlowJobName, data)
+		require.NoError(t, err)
+	}
+	check := func() {
+		var data []byte
+		require.NoError(t, conn.QueryRow(ctx, "SELECT config_proto FROM flows WHERE name=$1", cfg.FlowJobName).Scan(&data))
+		var got protos.FlowConnectionConfigsCore
+		require.NoError(t, proto.Unmarshal(data, &got))
+		require.True(t, proto.Equal(stored, &got))
+	}
+	commit := func(failure error) error {
+		return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
+			if err := updateSnowflakeRefreshConfig(ctx, tx, req, cfg.TableMappings, after); err != nil {
+				return err
+			}
+			return failure
+		})
+	}
+	save()
+	failure := errors.New("schema validation failed")
+	require.ErrorIs(t, commit(failure), failure)
+	check()
+	require.NoError(t, commit(nil))
+	stored.TableMappings[0].PostgresInclude = []string{"id", "name"}
+	check()
+	require.NoError(t, commit(nil), "lost response after commit")
+	check()
+	stored.TableMappings[0].PostgresInclude = []string{"id", "other"}
+	save()
+	requireInvalidRefresh(t, commit(nil))
+	check()
 }
