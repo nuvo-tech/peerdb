@@ -463,6 +463,28 @@ message RefreshSnowflakeSchemaResponse {
   int64 normalized_batch_id = 2;
 }
 
+// Complete, reviewed partition of physical PostgreSQL columns. Pending columns
+// are already eligible for CDC but have not appeared in the cache yet.
+message SnowflakeAllowlist {
+  string source_table_identifier = 1;
+  string destination_table_identifier = 2;
+  repeated string postgres_include = 3;
+  repeated string exclude = 4;
+  repeated string unlisted_columns = 5;
+  repeated string pending_columns = 6;
+}
+
+message InstallSnowflakeAllowlistsRequest {
+  string flow_job_name = 1;
+  string request_id = 2;
+  repeated SnowflakeAllowlist tables = 3;
+}
+
+message InstallSnowflakeAllowlistsResponse {
+  repeated SnowflakeAllowlist tables = 1;
+  int64 normalized_batch_id = 2;
+}
+
 message PeerDBVersionRequest {}
 message PeerDBVersionResponse {
   string version = 1;
@@ -764,6 +786,14 @@ service FlowService {
       returns (RefreshSnowflakeSchemaResponse) {
     option (google.api.http) = {
       post : "/v1/mirrors/refresh_snowflake_schema",
+      body : "*"
+    };
+  }
+
+  rpc InstallSnowflakeAllowlists(InstallSnowflakeAllowlistsRequest)
+      returns (InstallSnowflakeAllowlistsResponse) {
+    option (google.api.http) = {
+      post : "/v1/mirrors/install_snowflake_allowlists",
       body : "*"
     };
   }

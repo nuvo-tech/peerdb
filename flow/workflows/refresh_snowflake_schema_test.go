@@ -265,3 +265,49 @@ func TestSchemaRefreshCancellationCompletesHandler(t *testing.T) {
 	require.Error(t, env.GetWorkflowError())
 	env.AssertExpectations(t)
 }
+
+func TestSchemaRefreshSerializesAllowlistInstall(t *testing.T) {
+	env, writes := schemaRefreshTestEnvironment(t)
+	cfg, state, refresh := schemaRefreshTestInput()
+	state.SyncFlowOptions.TableMappings = []*protos.TableMapping{{
+		SourceTableIdentifier: "public.user", DestinationTableIdentifier: "raw.user",
+	}}
+	req := &protos.InstallSnowflakeAllowlistsRequest{
+		FlowJobName: cfg.FlowJobName, RequestId: "install",
+		Tables: []*protos.SnowflakeAllowlist{{
+			SourceTableIdentifier: "public.user", DestinationTableIdentifier: "raw.user", PostgresInclude: []string{"id"},
+		}},
+	}
+	env.OnActivity(flowable.InstallSnowflakeAllowlists, mock.Anything, mock.Anything, mock.Anything).
+		Return(int64(42), nil).After(5 * time.Second).Once()
+	completed := false
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflow(InstallSnowflakeAllowlistsUpdate, req.RequestId, &testsuite.TestUpdateCallback{
+			OnReject: func(err error) { require.NoError(t, err) },
+			OnComplete: func(value any, err error) {
+				require.NoError(t, err)
+				require.Equal(t, int64(42), value.(*protos.InstallSnowflakeAllowlistsResponse).NormalizedBatchId)
+				completed = true
+			},
+		}, req)
+	}, 0)
+	env.RegisterDelayedCallback(func() {
+		require.Empty(t, querySchemaRefreshState(t, env).SyncFlowOptions.TableMappings[0].PostgresInclude)
+		env.UpdateWorkflow(RefreshSnowflakeSchemaUpdate, refresh.RequestId, &testsuite.TestUpdateCallback{
+			OnAccept: func() { t.Error("accepted concurrent retirement") },
+			OnReject: func(err error) { require.Error(t, err) },
+		}, refresh)
+	}, time.Second)
+	env.RegisterDelayedCallback(func() {
+		current := querySchemaRefreshState(t, env)
+		require.True(t, completed)
+		require.Equal(t, protos.FlowStatus_STATUS_PAUSED, current.CurrentFlowStatus)
+		require.Equal(t, []string{"id"}, current.SyncFlowOptions.TableMappings[0].PostgresInclude)
+		require.Zero(t, writes.Load())
+		env.SignalWorkflow(model.FlowSignal.Name, model.NoopSignal)
+	}, 6*time.Second)
+	env.ExecuteWorkflow(CDCFlowWorkflow, cfg, state)
+	var continued *workflow.ContinueAsNewError
+	require.ErrorAs(t, env.GetWorkflowError(), &continued)
+	env.AssertExpectations(t)
+}

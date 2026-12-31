@@ -23,6 +23,10 @@ func validateSnowflakeSchemaRefresh(
 	if req == nil || req.FlowJobName != cfg.FlowJobName || req.RequestId == "" || len(req.Tables) == 0 {
 		return fmt.Errorf("schema refresh requires the mirror name, request ID, and selected tables")
 	}
+	return validatePausedSchemaChange(state)
+}
+
+func validatePausedSchemaChange(state *cdc_state.CDCFlowWorkflowState) error {
 	if state.CurrentFlowStatus != protos.FlowStatus_STATUS_PAUSED || state.ActiveSignal != model.PauseSignal {
 		return fmt.Errorf("schema refresh requires a paused mirror")
 	}
