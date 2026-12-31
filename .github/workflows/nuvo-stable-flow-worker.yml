@@ -57,7 +57,7 @@ jobs:
           done
           go test ./connectors/snowflake -run '^(TestGenerateNormalizedTableKeepsSnowflakeUserColumnsNullable|TestGenerateMergeStatementKeepsSnowflakeCastsNullable|TestGenerateAddColumnSQL|TestSnowflakeDefaultExpr|TestNormalizedTablesEnableChangeTracking)$'
           go test ./connectors/postgres -run '^(TestConfigureSnapshotSlotConnection|TestIntervalSinceLastNormalize|TestHandleSlotInfoRecordsHistoryBeforeFirstNormalize)'
-          go test ./activities -run '^(TestRefreshSnowflakeSchema|TestValidateSnowflakeSchemaRefresh|TestSnowflakeSchemaRefreshMappings)'
+          go test ./activities -run '^(TestInstallSnowflakeAllowlists|TestRefreshSnowflakeSchema|TestValidateSnowflakeSchemaRefresh|TestSnowflakeSchemaRefreshMappings)'
           go test ./workflows -run '^(TestSchemaRefresh|TestValidateSnowflakeSchemaRefresh|TestCDCFlowWorkflowReplay)'
           go test ./cmd -run '^(TestCanonicalSchemaRefreshRequest|TestSchemaRefreshUpdateError)$'
 

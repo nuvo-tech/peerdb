@@ -974,6 +974,9 @@ func CDCFlowWorkflow(
 	if err := registerSnowflakeSchemaRefresh(ctx, cfg, state); err != nil {
 		return state, fmt.Errorf("failed to register schema refresh update: %w", err)
 	}
+	if err := registerSnowflakeAllowlists(ctx, cfg, state); err != nil {
+		return state, fmt.Errorf("failed to register allowlist update: %w", err)
+	}
 	defer func() {
 		// A cancellation or a pending resume must not abandon an accepted update.
 		// The disconnected context lets canceled handlers finish before this run ends.
