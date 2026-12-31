@@ -135,6 +135,9 @@ func TestSchemaRefreshKeepsMirrorPaused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			env, configWrites := schemaRefreshTestEnvironment(t)
 			cfg, state, req := schemaRefreshTestInput()
+			state.SyncFlowOptions.TableMappings = []*protos.TableMapping{{
+				SourceTableIdentifier: "public.user", PostgresInclude: []string{"name", "password_hash", "id"},
+			}}
 			var response *protos.RefreshSnowflakeSchemaResponse
 			var activityErr error
 			if fail {
@@ -164,6 +167,11 @@ func TestSchemaRefreshKeepsMirrorPaused(t *testing.T) {
 				require.False(t, current.SchemaRefreshInProgress)
 				require.Equal(t, protos.FlowStatus_STATUS_PAUSED, current.CurrentFlowStatus)
 				require.Equal(t, model.PauseSignal, current.ActiveSignal)
+				want := []string{"name", "id"}
+				if fail {
+					want = []string{"name", "password_hash", "id"}
+				}
+				require.Equal(t, want, current.SyncFlowOptions.TableMappings[0].PostgresInclude)
 				require.Zero(t, configWrites.Load())
 				env.CancelWorkflow()
 			}, 2*time.Second)

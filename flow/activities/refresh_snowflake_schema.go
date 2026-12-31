@@ -6,12 +6,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PeerDB-io/peerdb/flow/connectors"
 	connmetadata "github.com/PeerDB-io/peerdb/flow/connectors/external_metadata"
+	connpostgres "github.com/PeerDB-io/peerdb/flow/connectors/postgres"
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 	"github.com/PeerDB-io/peerdb/flow/internal"
 	"github.com/PeerDB-io/peerdb/flow/pkg/common"
@@ -183,8 +185,77 @@ func refreshSnowflakeSchema(
 	return &protos.RefreshSnowflakeSchemaResponse{Tables: req.Tables, NormalizedBatchId: normalized}, nil
 }
 
+// A projected SELECT can't distinguish a dropped column from one we just
+// stopped selecting. Check physical names in pg_attribute on both source reads.
+func checkDroppedPostgresColumns(
+	ctx context.Context,
+	mappings []*protos.TableMapping,
+	req *protos.RefreshSnowflakeSchemaRequest,
+	getColumns func(context.Context, *common.QualifiedTable, []string, []string) ([]string, error),
+) error {
+	for i, mapping := range mappings {
+		if len(mapping.PostgresInclude) == 0 {
+			continue // validateSnowflakeSchemaRefresh sees the full schema.
+		}
+		table, err := common.ParseTableIdentifier(mapping.SourceTableIdentifier)
+		if err != nil {
+			return err
+		}
+		columns, err := getColumns(ctx, table, nil, nil)
+		if err != nil {
+			return err
+		}
+		for _, column := range req.Tables[i].Columns {
+			if slices.Contains(columns, column) {
+				return invalidSnowflakeSchemaRefresh("column %s.%s still exists on the source", mapping.SourceTableIdentifier, column)
+			}
+		}
+	}
+	return nil
+}
+
+// Lock and patch the stored config instead of overwriting it with workflow
+// settings. A retry after a lost response may see the already committed list.
+func updateSnowflakeRefreshConfig(
+	ctx context.Context, tx pgx.Tx, req *protos.RefreshSnowflakeSchemaRequest,
+	before, after []*protos.TableMapping,
+) error {
+	var data []byte
+	if err := tx.QueryRow(ctx, "SELECT config_proto FROM flows WHERE name=$1 FOR UPDATE", req.FlowJobName).Scan(&data); err != nil {
+		return err
+	}
+	var stored protos.FlowConnectionConfigsCore
+	if err := proto.Unmarshal(data, &stored); err != nil {
+		return err
+	}
+	selected, err := snowflakeSchemaRefreshMappings(&stored, req)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for i, mapping := range selected {
+		if proto.Equal(mapping, after[i]) {
+			continue
+		}
+		if !proto.Equal(mapping, before[i]) {
+			return invalidSnowflakeSchemaRefresh("catalog mapping changed for %s", mapping.SourceTableIdentifier)
+		}
+		mapping.PostgresInclude = after[i].PostgresInclude
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	data, err = proto.Marshal(&stored)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "UPDATE flows SET config_proto=$1, updated_at=now() WHERE name=$2", data, req.FlowJobName)
+	return err
+}
+
 // RefreshSnowflakeSchema is called only by the paused workflow, which holds all
-// state changes until this activity finishes. It changes catalog schemas only.
+// state changes until this activity finishes.
 func (a *FlowableActivity) RefreshSnowflakeSchema(
 	ctx context.Context,
 	cfg *protos.FlowConnectionConfigsCore,
@@ -193,6 +264,10 @@ func (a *FlowableActivity) RefreshSnowflakeSchema(
 	mappings, err := snowflakeSchemaRefreshMappings(cfg, req)
 	if err != nil {
 		return nil, err
+	}
+	refreshed, err := internal.RefreshedPostgresMappings(mappings, req.Tables)
+	if err != nil {
+		return nil, invalidSnowflakeSchemaRefresh("%s", err)
 	}
 	ctx = context.WithValue(ctx, shared.FlowNameKey, cfg.FlowJobName)
 	logger := internal.LoggerFromCtx(ctx)
@@ -207,18 +282,17 @@ func (a *FlowableActivity) RefreshSnowflakeSchema(
 			return nil, invalidSnowflakeSchemaRefresh("refresh requires a PostgreSQL source and Snowflake destination")
 		}
 	}
-	source, closeSource, err := connectors.GetByNameAs[connectors.GetTableSchemaConnector](ctx, cfg.Env, a.CatalogPool, cfg.SourceName)
+	source, closeSource, err := connectors.GetByNameAs[*connpostgres.PostgresConnector](ctx, cfg.Env, a.CatalogPool, cfg.SourceName)
 	if err != nil {
 		return nil, err
 	}
 	defer closeSource(ctx)
-	uncensored := make([]*protos.TableMapping, 0, len(mappings))
-	destinations := make([]string, 0, len(mappings))
-	for _, mapping := range mappings {
-		copy := proto.CloneOf(mapping)
-		copy.Exclude = nil
-		uncensored = append(uncensored, copy)
-		destinations = append(destinations, mapping.DestinationTableIdentifier)
+	sourceMappings := make([]*protos.TableMapping, len(refreshed))
+	destinations := make([]string, len(refreshed))
+	for i, mapping := range refreshed {
+		sourceMappings[i] = proto.CloneOf(mapping)
+		sourceMappings[i].Exclude = nil
+		destinations[i] = mapping.DestinationTableIdentifier
 	}
 	metadata := connmetadata.NewPostgresMetadataFromCatalog(logger, a.CatalogPool)
 	return refreshSnowflakeSchema(ctx, logger, mappings, req, snowflakeSchemaRefreshDeps{
@@ -226,7 +300,10 @@ func (a *FlowableActivity) RefreshSnowflakeSchema(
 			return internal.LoadTableSchemasFromCatalog(ctx, a.CatalogPool, cfg.FlowJobName, destinations)
 		},
 		loadSource: func(ctx context.Context) (map[string]*protos.TableSchema, error) {
-			return source.GetTableSchema(ctx, cfg.Env, cfg.Version, cfg.System, uncensored)
+			if err := checkDroppedPostgresColumns(ctx, refreshed, req, source.GetSelectedColumns); err != nil {
+				return nil, err
+			}
+			return source.GetTableSchema(ctx, cfg.Env, cfg.Version, cfg.System, sourceMappings)
 		},
 		progress: func(ctx context.Context) (int64, int64, error) {
 			synced, err := metadata.GetLastSyncBatchID(ctx, cfg.FlowJobName)
@@ -242,7 +319,12 @@ func (a *FlowableActivity) RefreshSnowflakeSchema(
 			return a.startNormalize(ctx, cfg, boundary, responses)
 		},
 		update: func(ctx context.Context, modify func(map[string]*protos.TableSchema) (map[string]*protos.TableSchema, error)) error {
-			return internal.ReadModifyWriteTableSchemasToCatalog(ctx, a.CatalogPool, logger, cfg.FlowJobName, destinations, modify)
+			return pgx.BeginFunc(ctx, a.CatalogPool.Pool, func(tx pgx.Tx) error {
+				if err := updateSnowflakeRefreshConfig(ctx, tx, req, mappings, refreshed); err != nil {
+					return err
+				}
+				return internal.ReadModifyWriteTableSchemasInTx(ctx, tx, logger, cfg.FlowJobName, destinations, modify)
+			})
 		},
 	})
 }

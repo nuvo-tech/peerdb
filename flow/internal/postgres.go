@@ -117,12 +117,21 @@ func ReadModifyWriteTableSchemasToCatalog(
 	tableNames []string,
 	modifyFn func(map[string]*protos.TableSchema) (map[string]*protos.TableSchema, error),
 ) error {
-	tx, err := catalogPool.Pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer shared.RollbackTx(tx, logger)
+	return pgx.BeginFunc(ctx, catalogPool.Pool, func(tx pgx.Tx) error {
+		return ReadModifyWriteTableSchemasInTx(ctx, tx, logger, flowName, tableNames, modifyFn)
+	})
+}
 
+// ReadModifyWriteTableSchemasInTx lets a refresh commit the selected schema
+// changes and their mirror configuration in the same catalog transaction.
+func ReadModifyWriteTableSchemasInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	logger log.Logger,
+	flowName string,
+	tableNames []string,
+	modifyFn func(map[string]*protos.TableSchema) (map[string]*protos.TableSchema, error),
+) error {
 	// read
 	tableSchemas, err := LoadTableSchemasFromCatalog(ctx, tx, flowName, tableNames)
 	if err != nil {
@@ -180,9 +189,6 @@ func ReadModifyWriteTableSchemasToCatalog(
 		return fmt.Errorf("failed to close batch results: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
 	return nil
 }
 
