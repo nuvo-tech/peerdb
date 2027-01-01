@@ -15,7 +15,22 @@ import (
 	"github.com/PeerDB-io/peerdb/flow/internal"
 	"github.com/PeerDB-io/peerdb/flow/pkg/common"
 	"github.com/PeerDB-io/peerdb/flow/shared"
+	"github.com/PeerDB-io/peerdb/flow/shared/types"
 )
+
+// CDC can record a new PostgreSQL enum as a string before its OID is known.
+// Both use STRING in Snowflake. Accept only that direction on a non-key
+// custom type, with every other field attribute identical.
+func isRediscoveredSnowflakeEnum(table *protos.TableSchema, cached, source *protos.FieldDescription) bool {
+	if table.System != protos.TypeSystem_Q || cached.Type != string(types.QValueKindString) ||
+		source.Type != string(types.QValueKindEnum) || cached.TypeSchemaName == "" ||
+		cached.TypeSchemaName == "pg_catalog" || cached.TypeModifier != -1 || slices.Contains(table.PrimaryKeyColumns, cached.Name) {
+		return false
+	}
+	asEnum := proto.CloneOf(cached)
+	asEnum.Type = source.Type
+	return proto.Equal(asEnum, source)
+}
 
 // Retain the cache's order and metadata. Newly selected fields are never
 // inserted into the cache: doing so would suppress normal CDC schema replay
@@ -57,6 +72,9 @@ func projectSnowflakeSchema(t *protos.SnowflakeAllowlist, cached, source *protos
 		delete(fields, f.Name)
 		if !slices.Contains(t.PostgresInclude, f.Name) {
 			continue
+		}
+		if f.Type != current.Type && isRediscoveredSnowflakeEnum(cached, f, current) {
+			f.Type = current.Type
 		}
 		// Initial schema discovery doesn't include the default expression
 		// captured on an ADD COLUMN. Preserve this and relaxed nullability.
