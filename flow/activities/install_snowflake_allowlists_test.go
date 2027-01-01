@@ -89,6 +89,57 @@ func TestInstallSnowflakeAllowlistsRefusesDrift(t *testing.T) {
 	}
 }
 
+func enumAllowlistFixture() (*protos.FlowConnectionConfigsCore, *protos.InstallSnowflakeAllowlistsRequest, *protos.TableSchema, *protos.TableSchema) {
+	cfg, req, old, source := allowlistFixture()
+	old.Columns[2] = &protos.FieldDescription{Name: "name", Type: "string", TypeSchemaName: "public", TypeModifier: -1, Nullable: true}
+	source.Columns[2] = proto.CloneOf(old.Columns[2])
+	source.Columns[2].Type = "enum"
+	return cfg, req, old, source
+}
+
+func TestInstallSnowflakeAllowlistsEnumDiscovery(t *testing.T) {
+	_, req, old, source := enumAllowlistFixture()
+	before := proto.CloneOf(old)
+	got, err := projectSnowflakeSchema(req.Tables[0], old, source)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(before, old))
+	require.Len(t, got.Columns, 2)
+	require.True(t, proto.Equal(got.Columns[1], source.Columns[2]))
+	again, err := projectSnowflakeSchema(req.Tables[0], got, source)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(got, again))
+
+	for name, change := range map[string]func(*protos.FieldDescription, *protos.FieldDescription){
+		"reverse":             func(c, s *protos.FieldDescription) { c.Type, s.Type = "enum", "string" },
+		"array":               func(c, s *protos.FieldDescription) { c.Type, s.Type = "array_string", "array_enum" },
+		"missing namespace":   func(c, s *protos.FieldDescription) { c.TypeSchemaName, s.TypeSchemaName = "", "" },
+		"builtin string":      func(c, _ *protos.FieldDescription) { c.TypeSchemaName = "pg_catalog" },
+		"changed namespace":   func(_, s *protos.FieldDescription) { s.TypeSchemaName = "other" },
+		"changed modifier":    func(c, _ *protos.FieldDescription) { c.TypeModifier = 12 },
+		"changed nullability": func(c, _ *protos.FieldDescription) { c.Nullable = false },
+		"historical default":  func(c, _ *protos.FieldDescription) { c.DefaultExpr = proto.String("'original'") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, s := proto.CloneOf(old), proto.CloneOf(source)
+			change(c.Columns[2], s.Columns[2])
+			_, err := projectSnowflakeSchema(req.Tables[0], c, s)
+			requireInvalidRefresh(t, err)
+		})
+	}
+	t.Run("replica key", func(t *testing.T) {
+		c, s := proto.CloneOf(old), proto.CloneOf(source)
+		c.PrimaryKeyColumns, s.PrimaryKeyColumns = []string{"name"}, []string{"name"}
+		_, err := projectSnowflakeSchema(req.Tables[0], c, s)
+		requireInvalidRefresh(t, err)
+	})
+	t.Run("native postgres type names", func(t *testing.T) {
+		c, s := proto.CloneOf(old), proto.CloneOf(source)
+		c.System, s.System = protos.TypeSystem_PG, protos.TypeSystem_PG
+		_, err := projectSnowflakeSchema(req.Tables[0], c, s)
+		requireInvalidRefresh(t, err)
+	})
+}
+
 func TestInstallSnowflakeAllowlistsTransaction(t *testing.T) {
 	if os.Getenv("PEERDB_CATALOG_HOST") == "" {
 		t.Skip("requires a test catalog")
@@ -102,7 +153,7 @@ func TestInstallSnowflakeAllowlistsTransaction(t *testing.T) {
 		CREATE TEMP TABLE metadata_last_sync_state(job_name text, sync_batch_id bigint, normalize_batch_id bigint);
 		INSERT INTO metadata_last_sync_state VALUES ('app', 42, 41)`)
 	require.NoError(t, err)
-	cfg, req, old, source := allowlistFixture()
+	cfg, req, old, source := enumAllowlistFixture()
 	after, err := internal.WithSnowflakeAllowlists(cfg, req)
 	require.NoError(t, err)
 	encode := func(m proto.Message) []byte {
@@ -125,7 +176,7 @@ func TestInstallSnowflakeAllowlistsTransaction(t *testing.T) {
 			return failure
 		})
 	}
-	check := func(expected *protos.FlowConnectionConfigsCore, columns int) {
+	check := func(expected *protos.FlowConnectionConfigsCore, columns int, lastType string) {
 		var data, schema []byte
 		require.NoError(t, conn.QueryRow(ctx, "SELECT config_proto,table_schema FROM flows CROSS JOIN table_schema_mapping").Scan(&data, &schema))
 		var config protos.FlowConnectionConfigsCore
@@ -134,18 +185,19 @@ func TestInstallSnowflakeAllowlistsTransaction(t *testing.T) {
 		require.NoError(t, proto.Unmarshal(schema, &table))
 		require.True(t, proto.Equal(expected, &config))
 		require.Len(t, table.Columns, columns)
+		require.Equal(t, lastType, table.Columns[columns-1].Type)
 	}
 	requireInvalidRefresh(t, apply(nil))
-	check(cfg, 3)
+	check(cfg, 3, "string")
 	_, err = conn.Exec(ctx, "UPDATE metadata_last_sync_state SET normalize_batch_id=42")
 	require.NoError(t, err)
 	failure := errors.New("abort")
 	require.ErrorIs(t, apply(failure), failure)
-	check(cfg, 3)
+	check(cfg, 3, "string")
 	require.NoError(t, apply(nil))
-	check(after, 2)
+	check(after, 2, "enum")
 	require.NoError(t, apply(nil), "retry a committed request after lost response")
-	check(after, 2)
+	check(after, 2, "enum")
 	cfg.MaxBatchSize++
 	after.MaxBatchSize++
 	requireInvalidRefresh(t, apply(nil))
