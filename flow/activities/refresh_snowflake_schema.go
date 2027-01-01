@@ -91,27 +91,63 @@ func validateSnowflakeSchemaRefresh(
 	}
 	processed := internal.BuildProcessedSchemaMapping(mappings, source, logger)
 	replacements := make(map[string]*protos.TableSchema, len(mappings))
+	var drift []string
 	for i, mapping := range mappings {
 		previous := proto.CloneOf(cached[mapping.DestinationTableIdentifier])
 		previous.Columns = slices.DeleteFunc(previous.Columns, func(field *protos.FieldDescription) bool {
 			return slices.Contains(req.Tables[i].Columns, field.Name)
 		})
 		current := proto.CloneOf(processed[mapping.DestinationTableIdentifier])
-		if len(previous.Columns) == len(current.Columns) {
-			for j, field := range previous.Columns {
-				// CDC can retain nullable metadata after SET NOT NULL on the source.
-				// Keep that permissive cached metadata; this operation only removes columns.
-				if field.Name == current.Columns[j].Name && field.Nullable {
-					current.Columns[j].Nullable = true
-				}
+		fields := make(map[string]*protos.FieldDescription, len(current.Columns))
+		for _, field := range current.Columns {
+			fields[field.Name] = field
+		}
+		for _, field := range previous.Columns {
+			fresh := fields[field.Name]
+			if fresh == nil {
+				continue
+			}
+			// CDC can retain permissive nullability after SET NOT NULL and the
+			// original ADD COLUMN default, which GetTableSchema does not read.
+			// Compare on a clone. An explicit conflicting default must still fail.
+			fresh.Nullable = fresh.Nullable || field.Nullable
+			if fresh.DefaultExpr == nil {
+				fresh.DefaultExpr = field.DefaultExpr
 			}
 		}
 		if !proto.Equal(previous, current) {
-			return nil, invalidSnowflakeSchemaRefresh("schema for %s has drift beyond the selected removed columns", mapping.SourceTableIdentifier)
+			drift = append(drift, mapping.SourceTableIdentifier+" ("+describeSnowflakeSchemaDrift(previous, current, fields)+")")
 		}
 		replacements[mapping.DestinationTableIdentifier] = previous
 	}
+	if len(drift) != 0 {
+		return nil, invalidSnowflakeSchemaRefresh("schema drift beyond the selected removed columns: %s", strings.Join(drift, ", "))
+	}
 	return replacements, nil
+}
+
+// Report names only. In particular, default expressions may contain literals.
+func describeSnowflakeSchemaDrift(cached, current *protos.TableSchema, fields map[string]*protos.FieldDescription) string {
+	var differences []string
+	for _, field := range cached.Columns {
+		fresh := fields[field.Name]
+		switch {
+		case fresh == nil:
+			differences = append(differences, "cached only "+field.Name)
+		case !proto.Equal(field, fresh):
+			differences = append(differences, "changed "+field.Name)
+		}
+		delete(fields, field.Name)
+	}
+	for _, field := range current.Columns {
+		if fields[field.Name] != nil {
+			differences = append(differences, "source only "+field.Name)
+		}
+	}
+	if len(differences) == 0 {
+		return "column order or table metadata changed"
+	}
+	return strings.Join(differences, ", ")
 }
 
 type snowflakeSchemaRefreshDeps struct {

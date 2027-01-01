@@ -114,6 +114,17 @@ func TestValidateSnowflakeSchemaRefresh(t *testing.T) {
 			cached["raw.user"].Columns[2].Nullable = true
 			source["public.user"].Columns[1].Type = "int64"
 		},
+		"explicit different default": func(_ *protos.FlowConnectionConfigsCore, _ *protos.RefreshSnowflakeSchemaRequest, cached, source map[string]*protos.TableSchema) {
+			cached["raw.user"].Columns[2].DefaultExpr = proto.String("old")
+			source["public.user"].Columns[1].DefaultExpr = proto.String("new")
+		},
+		"type change with cached default": func(_ *protos.FlowConnectionConfigsCore, _ *protos.RefreshSnowflakeSchemaRequest, cached, source map[string]*protos.TableSchema) {
+			cached["raw.user"].Columns[2].DefaultExpr = proto.String("false")
+			source["public.user"].Columns[1].Type = "bool"
+		},
+		"reordered fields": func(_ *protos.FlowConnectionConfigsCore, _ *protos.RefreshSnowflakeSchemaRequest, _ map[string]*protos.TableSchema, source map[string]*protos.TableSchema) {
+			slices.Reverse(source["public.user"].Columns)
+		},
 		"added column": func(_ *protos.FlowConnectionConfigsCore, _ *protos.RefreshSnowflakeSchemaRequest, _ map[string]*protos.TableSchema, source map[string]*protos.TableSchema) {
 			source["public.user"].Columns = append(source["public.user"].Columns, &protos.FieldDescription{Name: "new", Type: "string"})
 		},
@@ -168,6 +179,48 @@ func TestValidateSnowflakeSchemaRefresh(t *testing.T) {
 		second, err := validateSnowflakeSchemaRefresh(logger, cfg.TableMappings, req, result, source)
 		require.NoError(t, err)
 		require.True(t, proto.Equal(result["raw.user"], second["raw.user"]))
+	})
+
+	t.Run("preserves defaults recorded by CDC but absent from schema discovery", func(t *testing.T) {
+		cfg, req, cached, source := snowflakeRefreshFixture()
+		for _, name := range []string{"enabled", "managed"} {
+			flag := &protos.FieldDescription{Name: name, Type: "bool", TypeModifier: -1, TypeSchemaName: "pg_catalog"}
+			source["public.user"].Columns = append(source["public.user"].Columns, proto.CloneOf(flag))
+			flag.DefaultExpr = proto.String("false")
+			cached["raw.user"].Columns = append(cached["raw.user"].Columns, flag)
+		}
+		before := proto.CloneOf(cached["raw.user"])
+		expected := proto.CloneOf(before)
+		expected.Columns = slices.Delete(expected.Columns, 1, 2)
+		fresh := proto.CloneOf(source["public.user"])
+		logger := log.NewStructuredLogger(slog.Default())
+		result, err := validateSnowflakeSchemaRefresh(logger, cfg.TableMappings, req, cached, source)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(expected, result["raw.user"]))
+		require.True(t, proto.Equal(before, cached["raw.user"]))
+		require.True(t, proto.Equal(fresh, source["public.user"]))
+		again, err := validateSnowflakeSchemaRefresh(logger, cfg.TableMappings, req, result, source)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(expected, again["raw.user"]))
+	})
+
+	t.Run("reports drift across selected tables without exposing default values", func(t *testing.T) {
+		cfg, req, cached, source := snowflakeRefreshFixture()
+		cfg.TableMappings = append(cfg.TableMappings, &protos.TableMapping{SourceTableIdentifier: "public.org", DestinationTableIdentifier: "raw.org"})
+		req.Tables = append(req.Tables, &protos.SnowflakeSchemaColumnRemoval{SourceTableIdentifier: "public.org", Columns: []string{"password"}})
+		cached["raw.org"] = proto.CloneOf(cached["raw.user"])
+		cached["raw.org"].TableIdentifier = "public.org"
+		source["public.org"] = proto.CloneOf(source["public.user"])
+		source["public.org"].TableIdentifier = "public.org"
+		source["public.org"].Columns[1].DefaultExpr = proto.String("do-not-log")
+		source["public.user"].Columns[1].Name = "renamed"
+		result, err := validateSnowflakeSchemaRefresh(log.NewStructuredLogger(slog.Default()), cfg.TableMappings, req, cached, source)
+		requireInvalidRefresh(t, err)
+		require.Nil(t, result)
+		for _, name := range []string{"public.user", "public.org", "name", "renamed"} {
+			require.ErrorContains(t, err, name)
+		}
+		require.NotContains(t, err.Error(), "do-not-log")
 	})
 
 	t.Run("preserves existing exclusions", func(t *testing.T) {
